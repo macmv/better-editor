@@ -11,7 +11,7 @@ use std::{
 use anstyle_parse::{Parser, Utf8Parser};
 use expect_test::Expect;
 
-use crate::{BuiltinColor, Lines, PtyHost, Screen, Size, Terminal, TerminalState};
+use crate::{BuiltinColor, Lines, Position, PtyHost, Screen, Size, Terminal, TerminalState};
 
 // --- Sequence builder ---
 
@@ -143,7 +143,7 @@ impl Vt {
 
     let mut out = String::new();
     for row in 0..size.rows {
-      let line = self.state.grid.line(row).unwrap();
+      let line = self.state.screen_line(row).unwrap();
       out.push('|');
       let mut s = line.to_string();
       if row == cursor.row {
@@ -307,7 +307,7 @@ fn erase_chars_uses_current_background() {
   vt.feed(s().set_bg(BuiltinColor::Red).print("line 2          "));
   vt.feed(s().move_to(0, 0).reset_style().set_bg(BuiltinColor::Blue).print("\x1b[8X"));
 
-  let line = vt.state.grid.line(0).unwrap();
+  let line = vt.state.screen_line(0).unwrap();
   let bgs: Vec<_> = line.specific_styles(|_, style| style.background).collect();
   let color = |color| Some(crate::TerminalColor::Builtin { color, bright: false });
   // Cells 0..8 were erased with a blue background; the rest are untouched.
@@ -315,7 +315,7 @@ fn erase_chars_uses_current_background() {
 }
 
 fn key(vt: &Vt, row: usize) -> (u64, u64) {
-  let line = vt.state.grid.line(row).unwrap();
+  let line = vt.state.screen_line(row).unwrap();
   (line.id(), line.stamp())
 }
 
@@ -349,8 +349,8 @@ fn scrolling_moves_ids_with_the_text() {
   assert_eq!(key(&vt, 1), c);
   // The new bottom line has a fresh id, and "a" is in scrollback.
   assert!(![b.0, c.0].contains(&key(&vt, 2).0));
-  assert_eq!(vt.state.scrollback.len(), 1);
-  assert_eq!(vt.state.scrollback[0].to_string().trim_end(), "a");
+  assert_eq!(vt.state.scrollback_len(), 1);
+  assert_eq!(vt.state.absolute_line(0).unwrap().to_string().trim_end(), "a");
 }
 
 #[test]
@@ -359,12 +359,12 @@ fn scrollback_is_capped() {
   for i in 0..crate::SCROLLBACK_LIMIT + 50 {
     vt.feed(s().print(&format!("{}", i % 10)).crlf());
   }
-  assert_eq!(vt.state.scrollback.len(), crate::SCROLLBACK_LIMIT);
+  assert_eq!(vt.state.scrollback_len(), crate::SCROLLBACK_LIMIT);
   // The first line only reaches scrollback on the second linefeed, so there are
   // LIMIT + 49 lines in total. The oldest 49 were dropped, which makes line
   // 49 (printed as "9") the oldest.
-  assert_eq!(vt.state.scrollback[0].to_string().trim_end(), "9");
-  assert_eq!(vt.state.scrollback[1].to_string().trim_end(), "0");
+  assert_eq!(vt.state.absolute_line(0).unwrap().to_string().trim_end(), "9");
+  assert_eq!(vt.state.absolute_line(1).unwrap().to_string().trim_end(), "0");
 }
 
 // --- Fast path ---
@@ -495,8 +495,9 @@ fn ascii_fast_path_matches_the_parser() {
     }
     slow.feed_slow(&bytes);
 
-    let rows =
-      |vt: &Vt| (0..4).map(|row| vt.state.grid.line(row).unwrap().to_string()).collect::<Vec<_>>();
+    let rows = |vt: &Vt| {
+      (0..4).map(|row| vt.state.screen_line(row).unwrap().to_string()).collect::<Vec<_>>()
+    };
     assert_eq!(
       rows(&fast),
       rows(&slow),
@@ -505,11 +506,11 @@ fn ascii_fast_path_matches_the_parser() {
     );
     assert_eq!(fast.cursor(), slow.cursor(), "seed {seed}");
     assert_eq!(fast.state.cursor.pending_wrap, slow.state.cursor.pending_wrap, "seed {seed}");
-    assert_eq!(fast.state.scrollback.len(), slow.state.scrollback.len(), "seed {seed}");
+    assert_eq!(fast.state.scrollback_len(), slow.state.scrollback_len(), "seed {seed}");
 
     for row in 0..4 {
       let styles = |vt: &Vt| {
-        vt.state.grid.line(row).unwrap().specific_styles(|_, style| style).collect::<Vec<_>>()
+        vt.state.screen_line(row).unwrap().specific_styles(|_, style| style).collect::<Vec<_>>()
       };
       assert_eq!(styles(&fast), styles(&slow), "seed {seed}, row {row}");
     }
@@ -554,7 +555,7 @@ fn terminal() -> (Terminal, Script) {
 }
 
 fn row(term: &Terminal, row: usize) -> String {
-  term.emu().state.grid.line(row).unwrap().to_string().trim_end().to_string()
+  term.emu().state.screen_line(row).unwrap().to_string().trim_end().to_string()
 }
 
 const BSU: &str = "\x1b[?2026h";
@@ -651,7 +652,7 @@ fn synchronized_update_mode_can_be_queried() {
 fn emulator_feed_and_replies() {
   let mut emu = crate::Emulator::new(Size { rows: 3, cols: 8 });
   emu.feed(b"hi\x1b[6n");
-  assert_eq!(emu.state().grid.line(0).unwrap().to_string().trim_end(), "hi");
+  assert_eq!(emu.state().screen_line(0).unwrap().to_string().trim_end(), "hi");
   assert_eq!(emu.take_replies(), b"\x1b[1;3R");
   assert!(emu.take_replies().is_empty());
 
@@ -666,10 +667,10 @@ fn emulator_synchronized_update_held() {
   let mut emu = crate::Emulator::new(Size { rows: 3, cols: 8 });
   emu.feed(format!("{BSU}abc").as_bytes());
   assert!(emu.is_holding());
-  assert_eq!(emu.state().grid.line(0).unwrap().to_string().trim_end(), "");
+  assert_eq!(emu.state().screen_line(0).unwrap().to_string().trim_end(), "");
   emu.feed(ESU.as_bytes());
   assert!(!emu.is_holding());
-  assert_eq!(emu.state().grid.line(0).unwrap().to_string().trim_end(), "abc");
+  assert_eq!(emu.state().screen_line(0).unwrap().to_string().trim_end(), "abc");
 }
 
 #[test]
@@ -686,7 +687,7 @@ fn emulator_used_rows() {
 
   // Scrollback counts in full.
   emu.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
-  assert_eq!(emu.state().scrollback.len(), 2);
+  assert_eq!(emu.state().scrollback_len(), 2);
   assert_eq!(emu.used_rows(), 6);
 }
 
@@ -968,7 +969,7 @@ fn screen_capture_matches_the_state_across_scrolling() {
     vt.feed(step);
     screen.capture(&vt.state);
 
-    let total = vt.state.scrollback.len() + vt.state.size.rows;
+    let total = vt.state.scrollback_len() + vt.state.size.rows;
     for index in 0..total {
       let want = vt.state.absolute_line(index).unwrap().to_string();
       // The screen only keeps the visible rows, and one more on each side.

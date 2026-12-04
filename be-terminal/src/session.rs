@@ -140,17 +140,16 @@ pub(crate) struct Core {
   shared:  Arc<Shared>,
 
   // Whether the emulator has changed since it was last published.
-  changed: bool,
-  // How far back the last published screen was scrolled.
-  offset:  usize,
-  // `scrollback_pushed` as of the last publish.
-  pushed:  u64,
+  changed:  bool,
+  // The scroll position last agreed with the ui (see `publish`). If `Shared`
+  // holds something else, the ui has asked for a new position.
+  viewport: usize,
 }
 
 impl Core {
   /// Makes an emulator, and publishes its blank screen.
   pub fn new(size: Size, shared: Arc<Shared>) -> Core {
-    let mut core = Core { emu: Emulator::new(size), shared, changed: true, offset: 0, pushed: 0 };
+    let mut core = Core { emu: Emulator::new(size), shared, changed: true, viewport: 0 };
     core.publish();
     core
   }
@@ -194,9 +193,7 @@ impl Core {
       self.changed = true;
     }
 
-    if self.shared.viewport.load(Ordering::Relaxed).min(self.emu.state.scrollback.len())
-      != self.offset
-    {
+    if self.shared.viewport.load(Ordering::Relaxed) != self.viewport {
       self.changed = true;
     }
 
@@ -211,20 +208,24 @@ impl Core {
     }
     self.changed = false;
 
-    // If the ui is scrolled back, keep it looking at the same lines as new
-    // ones are pushed into scrollback, instead of letting them slide past.
-    let pushed = self.emu.state.scrollback_pushed;
-    let new = usize::try_from(pushed - self.pushed).unwrap_or(usize::MAX);
-    self.pushed = pushed;
-    if new > 0 {
-      let max = self.emu.state.scrollback.len();
-      let _ = self.shared.viewport.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-        if v == 0 { None } else { Some(v.saturating_add(new).min(max)) }
-      });
+    // The emulator keeps a scrolled back view on the same text as new lines are
+    // pushed into scrollback (see `TerminalState::set_viewport_offset`), so the
+    // ui only needs to be heard when it asks for a different position.
+    let asked = self.shared.viewport.load(Ordering::Relaxed);
+    if asked != self.viewport {
+      self.emu.state.set_viewport_offset(asked);
     }
-
-    self.offset = self.shared.viewport.load(Ordering::Relaxed).min(self.emu.state.scrollback.len());
-    self.emu.state.viewport_offset = self.offset;
+    let offset = self.emu.state.viewport_offset();
+    // If the ui changed its mind since it was read, the next publish sees that.
+    self.viewport = match self.shared.viewport.compare_exchange(
+      asked,
+      offset,
+      Ordering::Relaxed,
+      Ordering::Relaxed,
+    ) {
+      Ok(_) => offset,
+      Err(_) => asked,
+    };
 
     {
       let mut screen = self.shared.published();

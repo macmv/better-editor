@@ -3,16 +3,34 @@
 //! The emulator belongs to whoever reads the pty, so the ui never touches it.
 //! The reader copies what changed into a `Screen` that is shared with the ui,
 //! and the ui copies from that into its own `Screen`, and draws from that.
-//! Both copies skip lines that are already up to date (see `OwnedLine::stamp`),
+//! Both copies skip lines that are already up to date (see `LineRef::stamp`),
 //! so they cost about as much as what changed.
 
-use crate::{Cursor, Emulator, InputModes, MouseMode, MouseModes, OwnedLine, Size, TerminalState};
+use crate::{
+  Cursor, Emulator, InputModes, LineRef, MouseMode, MouseModes, Size, TerminalState, grid::Cell,
+  pagelist::RowMeta,
+};
+
+/// A copy of a line, with the same id and stamp as the original, as it is the
+/// same line as far as a renderer can tell.
+struct OwnedLine {
+  cells: Vec<Cell>,
+  meta:  RowMeta,
+}
+
+impl OwnedLine {
+  fn copy_of(line: LineRef<'_>) -> Self {
+    OwnedLine { cells: line.cells().to_vec(), meta: *line.meta() }
+  }
+
+  fn as_ref(&self) -> LineRef<'_> { LineRef::new(&self.cells, &self.meta) }
+}
 
 /// Lines of scrollback followed by the screen, which is what is drawn.
 pub trait Lines {
   /// The line at `index` of scrollback followed by the screen, or `None` if it
   /// is out of range. Index 0 is the oldest line of scrollback.
-  fn absolute_line(&self, index: usize) -> Option<&OwnedLine>;
+  fn absolute_line(&self, index: usize) -> Option<LineRef<'_>>;
 
   /// The number of lines of scrollback.
   fn scrollback_len(&self) -> usize;
@@ -22,7 +40,7 @@ pub trait Lines {
 }
 
 impl Lines for TerminalState {
-  fn absolute_line(&self, index: usize) -> Option<&OwnedLine> {
+  fn absolute_line(&self, index: usize) -> Option<LineRef<'_>> {
     TerminalState::absolute_line(self, index)
   }
   fn scrollback_len(&self) -> usize { TerminalState::scrollback_len(self) }
@@ -102,15 +120,16 @@ impl Screen {
   pub fn size(&self) -> Size { self.size }
 
   /// Returns a visible line, where 0 is the top of the viewport.
-  pub fn visible_line(&self, index: usize) -> Option<&OwnedLine> {
+  pub fn visible_line(&self, index: usize) -> Option<LineRef<'_>> {
     self.absolute_line((self.scrollback_len + index).checked_sub(self.viewport_offset)?)
   }
 
   /// Copies the visible lines of `state`, and one more row on each side for
   /// scrolling. Reuses the allocations of the previous snapshot.
   pub(crate) fn capture(&mut self, state: &TerminalState) {
-    let scrollback_len = state.scrollback.len();
-    let top = scrollback_len - state.viewport_offset.min(scrollback_len);
+    let scrollback_len = state.scrollback_len();
+    let viewport_offset = state.viewport_offset();
+    let top = scrollback_len - viewport_offset.min(scrollback_len);
     let total = scrollback_len + state.size.rows;
 
     let first = top.saturating_sub(1);
@@ -120,7 +139,7 @@ impl Screen {
 
     self.first = first;
     self.scrollback_len = scrollback_len;
-    self.viewport_offset = state.viewport_offset;
+    self.viewport_offset = viewport_offset;
     self.size = state.size;
     self.cursor = state.cursor;
   }
@@ -128,7 +147,7 @@ impl Screen {
   /// Makes this a copy of `other`, which was made by `capture`. Lines that
   /// haven't changed since the last copy are left alone.
   pub(crate) fn capture_from(&mut self, other: &Screen) {
-    self.copy_lines(other.lines.iter());
+    self.copy_lines(other.lines.iter().map(OwnedLine::as_ref));
 
     self.first = other.first;
     self.scrollback_len = other.scrollback_len;
@@ -138,15 +157,19 @@ impl Screen {
     self.modes = other.modes;
   }
 
-  fn copy_lines<'a>(&mut self, lines: impl Iterator<Item = &'a OwnedLine>) {
+  fn copy_lines<'a>(&mut self, lines: impl Iterator<Item = LineRef<'a>>) {
     let mut count = 0;
     for (i, src) in lines.enumerate() {
       match self.lines.get_mut(i) {
         // The same id and stamp means the same cells, so there is nothing to
         // copy.
-        Some(dst) if dst.id() == src.id() && dst.stamp() == src.stamp() => {}
-        Some(dst) => dst.clone_from(src),
-        None => self.lines.push(src.clone()),
+        Some(dst) if dst.meta == *src.meta() => {}
+        Some(dst) => {
+          dst.cells.clear();
+          dst.cells.extend_from_slice(src.cells());
+          dst.meta = *src.meta();
+        }
+        None => self.lines.push(OwnedLine::copy_of(src)),
       }
       count += 1;
     }
@@ -155,8 +178,8 @@ impl Screen {
 }
 
 impl Lines for Screen {
-  fn absolute_line(&self, index: usize) -> Option<&OwnedLine> {
-    self.lines.get(index.checked_sub(self.first)?)
+  fn absolute_line(&self, index: usize) -> Option<LineRef<'_>> {
+    self.lines.get(index.checked_sub(self.first)?).map(OwnedLine::as_ref)
   }
   fn scrollback_len(&self) -> usize { self.scrollback_len }
   fn viewport_offset(&self) -> usize { self.viewport_offset }

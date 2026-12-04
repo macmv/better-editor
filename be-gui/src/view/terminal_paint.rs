@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, ops::Range};
 
-use be_terminal::{BuiltinColor, Lines, OwnedLine, Position, StyleFlags, TerminalColor};
+use be_terminal::{BuiltinColor, LineRef, Lines, Position, StyleFlags, TerminalColor};
 use kurbo::{Rect, Size, Stroke};
 use parley::FontWeight;
 use peniko::color::AlphaColor;
@@ -79,7 +79,7 @@ struct LineLayout {
 }
 
 struct CachedLine {
-  // `OwnedLine::stamp` when the layout was built.
+  // `LineRef::stamp` when the layout was built.
   stamp:     u64,
   // The columns that were drawn selected when the layout was built.
   selection: Option<Range<usize>>,
@@ -90,11 +90,11 @@ struct CachedLine {
 
 /// Draws rows of terminal lines, and caches their layouts.
 ///
-/// The cache is keyed by `OwnedLine::id`, so a painter should only be used
+/// The cache is keyed by `LineRef::id`, so a painter should only be used
 /// with a single emulator. Use one painter per emulator.
 #[derive(Default)]
 pub struct TerminalPainter {
-  // Layouts of lines we have already drawn, by `OwnedLine::id`. Terminal lines
+  // Layouts of lines we have already drawn, by `LineRef::id`. Terminal lines
   // keep their id as they scroll, so scrolling and redraws of unchanged lines
   // never rebuild a layout.
   cached_layouts:   HashMap<u64, CachedLine>,
@@ -240,11 +240,7 @@ impl TerminalPainter {
 }
 
 /// The line drawn at displayed row `i`.
-fn display_line<'a>(
-  state: &'a impl Lines,
-  options: &DrawOptions,
-  i: isize,
-) -> Option<&'a OwnedLine> {
+fn display_line<'a>(state: &'a impl Lines, options: &DrawOptions, i: isize) -> Option<LineRef<'a>> {
   state.absolute_line(usize::try_from(options.first_row as isize + i).ok()?)
 }
 
@@ -273,7 +269,7 @@ fn selection_cols(selection: Option<(Position, Position)>, row: isize) -> Option
 
 fn build_line(
   render: &mut Render,
-  line: &OwnedLine,
+  line: LineRef<'_>,
   selection: Option<&Range<usize>>,
 ) -> LineLayout {
   puffin::profile_function!();

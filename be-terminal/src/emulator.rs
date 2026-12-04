@@ -88,14 +88,14 @@ impl Emulator {
   /// to the last row that has text or the cursor. On the alternate screen, this
   /// is the whole screen.
   pub fn used_rows(&self) -> usize {
-    let scrollback = self.state.scrollback.len();
+    let scrollback = self.state.scrollback_len();
     if self.state.alt_screen {
       return scrollback + self.state.size.rows;
     }
 
     let mut used = self.state.cursor.row + 1;
     for row in (used..self.state.size.rows).rev() {
-      if let Some(line) = self.state.grid.line(row)
+      if let Some(line) = self.state.screen_line(row)
         && !line.to_string().trim_end().is_empty()
       {
         used = row + 1;
@@ -107,17 +107,17 @@ impl Emulator {
   }
 
   /// A row of the visible screen.
-  pub fn screen_line(&self, row: usize) -> Option<&crate::OwnedLine> {
-    // The grids are swapped when entering the alternate screen, so `grid` is
-    // always visible.
-    self.state.grid.line(row)
+  pub fn screen_line(&self, row: usize) -> Option<crate::LineRef<'_>> {
+    self.state.screen_line(row)
   }
 
   /// Scrollback and screen as text, one string per line, with trailing blanks
   /// removed. Trailing empty lines on the screen are dropped.
   pub fn lines(&self) -> Vec<String> {
-    let mut out: Vec<String> =
-      self.state.scrollback.iter().map(|l| l.to_string().trim_end().to_string()).collect();
+    let mut out: Vec<String> = (0..self.state.scrollback_len())
+      .filter_map(|i| self.state.absolute_line(i))
+      .map(|l| l.to_string().trim_end().to_string())
+      .collect();
     for row in 0..self.state.size.rows {
       if let Some(l) = self.screen_line(row) {
         out.push(l.to_string().trim_end().to_string());

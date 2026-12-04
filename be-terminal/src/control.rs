@@ -11,16 +11,14 @@ impl Perform for TerminalState {
     self.ground = true;
 
     if self.cursor.pending_wrap {
-      self.cursor.col = 0;
-      self.cursor.pending_wrap = false;
-      self.linefeed();
+      self.wrap();
     }
 
     if self.cursor.insert {
-      self.grid.line_mut(self.cursor.row).shift_right_from(self.cursor.pos.col);
+      self.pages.line_mut(self.cursor.row).shift_right_from(self.cursor.pos.col);
     }
 
-    self.grid.put(
+    self.pages.put(
       self.cursor.pos,
       self.charsets[self.cursor.active_charset].map(c),
       self.cursor.style,
@@ -45,9 +43,9 @@ impl Perform for TerminalState {
 
         for _ in 0..dist {
           if self.cursor.insert {
-            self.grid.line_mut(self.cursor.row).shift_right_from(self.cursor.pos.col);
+            self.pages.line_mut(self.cursor.row).shift_right_from(self.cursor.pos.col);
           }
-          self.grid.put(self.cursor.pos, ' ', self.cursor.style);
+          self.pages.put(self.cursor.pos, ' ', self.cursor.style);
           self.cursor.col += 1;
         }
       }
@@ -95,7 +93,7 @@ impl Perform for TerminalState {
       (b'H', []) => unhandled!("set horizontal tab stop"),
       (b'M', []) => {
         if self.cursor.row == self.scroll_start {
-          self.grid.scroll_down(self.scroll_start..self.scroll_end, self.cursor.style);
+          self.pages.scroll_down(self.scroll_start..self.scroll_end, self.cursor.style);
         } else {
           self.cursor.row = self.cursor.row.saturating_sub(1);
         }
@@ -221,8 +219,8 @@ impl Perform for TerminalState {
 
     match (action, intermediates) {
       (b'@', []) => {
-        self.grid.line_mut(self.cursor.row).shift_right_from(self.cursor.col);
-        self.grid.put(self.cursor.pos, ' ', self.cursor.style);
+        self.pages.line_mut(self.cursor.row).shift_right_from(self.cursor.col);
+        self.pages.put(self.cursor.pos, ' ', self.cursor.style);
       }
       (b'A', []) => self.move_up(next_param_or(1)),
       (b'B', []) | (b'e', []) => self.move_down(next_param_or(1)),
@@ -269,10 +267,11 @@ impl Perform for TerminalState {
       (b'J', []) => match next_param_or(0) {
         0 => self.clear_screen_down(),
         1 => self.clear_screen_up(),
-        2 => self.grid.clear(self.cursor.style),
+        2 => self.pages.clear_active(self.cursor.style),
         3 => {
-          self.grid.clear(self.cursor.style);
-          self.scrollback.clear();
+          self.pages.clear_active(self.cursor.style);
+          self.primary_mut().erase_scrollback();
+          self.settle_viewport();
         }
         param => unhandled!("clear screen with {}", param),
       },
@@ -284,13 +283,8 @@ impl Perform for TerminalState {
       },
       (b'k', [b' ']) => unhandled!("set scp"),
       (b'L', []) => {
-        let count = (next_param_or(1) as usize).clamp(1, self.scroll_end - self.cursor.row);
-        for i in (self.cursor.row..=self.scroll_end.saturating_sub(count + 1)).rev() {
-          self.grid.swap(i, i + count);
-        }
-        for i in self.cursor.row..self.cursor.row + count {
-          self.grid.line_mut(i).clear(self.cursor.style);
-        }
+        let count = next_param_or(1) as usize;
+        self.pages.insert_lines(self.cursor.row, count, self.scroll_end, self.cursor.style);
         self.cursor.col = 0;
       }
       (b'l', []) => {
@@ -304,13 +298,8 @@ impl Perform for TerminalState {
         }
       }
       (b'M', []) => {
-        let count = (next_param_or(1) as usize).clamp(1, self.scroll_end - self.cursor.row);
-        for i in self.cursor.row..self.scroll_end - count {
-          self.grid.swap(i, i + count);
-        }
-        for i in (self.scroll_end - count)..self.scroll_end {
-          self.grid.line_mut(i).clear(self.cursor.style);
-        }
+        let count = next_param_or(1) as usize;
+        self.pages.delete_lines(self.cursor.row, count, self.scroll_end, self.cursor.style);
         self.cursor.col = 0;
       }
       (b'm', []) => self.set_graphics_mode(params),
@@ -331,7 +320,7 @@ impl Perform for TerminalState {
         };
       }
       (b'P', []) => {
-        self.grid.line_mut(self.cursor.row).delete_chars_at(
+        self.pages.line_mut(self.cursor.row).delete_chars_at(
           self.cursor.col,
           next_param_or(1) as usize,
           self.cursor.style,
@@ -374,21 +363,16 @@ impl Perform for TerminalState {
         self.cursor.col = 0;
       }
       (b'S', []) => {
-        for _ in 0..next_param_or(1) {
-          let old = self.grid.scroll_up(
-            self.scroll_start..self.scroll_end,
-            self.cursor.style,
-            self.spare.take(),
-          );
-          self.spare = Some(old);
-        }
+        // Unlike a linefeed, this never pushes lines into scrollback.
+        let count = next_param_or(1) as usize;
+        self.pages.delete_lines(self.scroll_start, count, self.scroll_end, self.cursor.style);
       }
       (b's', []) => {
         self.saved_cursor = Some(self.cursor);
       }
       (b'T', []) => {
         for _ in 0..next_param_or(1) {
-          self.grid.scroll_down(self.scroll_start..self.scroll_end, self.cursor.style);
+          self.pages.scroll_down(self.scroll_start..self.scroll_end, self.cursor.style);
         }
       }
       (b't', []) => match next_param_or(0) {
@@ -431,7 +415,7 @@ impl Perform for TerminalState {
         for i in self.cursor.col
           ..(next_param_or(1) as usize + self.cursor.col).clamp(self.cursor.col + 1, self.size.cols)
         {
-          self.grid.put(crate::Position { row: self.cursor.row, col: i }, ' ', self.cursor.style);
+          self.pages.put(crate::Position { row: self.cursor.row, col: i }, ' ', self.cursor.style);
         }
       }
       (b'Z', []) => unhandled!("move backward tabs"),
@@ -459,31 +443,26 @@ impl TerminalState {
   }
 
   fn clear_screen_down(&mut self) {
-    for line in self.cursor.row..=self.size.rows - 1 {
-      self.grid.line_mut(line).clear(self.cursor.style);
+    for row in self.cursor.row..self.size.rows {
+      self.pages.clear_row(row, self.cursor.style);
     }
   }
 
   fn clear_screen_up(&mut self) {
-    for line in 0..=self.cursor.row {
-      self.grid.line_mut(line).clear(self.cursor.style);
+    for row in 0..=self.cursor.row {
+      self.pages.clear_row(row, self.cursor.style);
     }
   }
 
   fn clear_line_right(&mut self) {
-    self
-      .grid
-      .line_mut(self.cursor.row)
-      .clear_range(self.cursor.col..=self.size.cols - 1, self.cursor.style);
+    self.pages.clear_range(self.cursor.row, self.cursor.col..self.size.cols, self.cursor.style);
   }
 
   fn clear_line_left(&mut self) {
-    self.grid.line_mut(self.cursor.row).clear_range(0..=self.cursor.col, self.cursor.style);
+    self.pages.clear_range(self.cursor.row, 0..self.cursor.col + 1, self.cursor.style);
   }
 
-  fn clear_line(&mut self) {
-    self.grid.line_mut(self.cursor.row).clear_range(0..=self.size.cols - 1, self.cursor.style);
-  }
+  fn clear_line(&mut self) { self.pages.clear_row(self.cursor.row, self.cursor.style); }
 
   /// Prints a run of printable ASCII, the same as calling `print` on each byte.
   pub(crate) fn print_ascii(&mut self, mut run: &[u8]) {
@@ -500,13 +479,11 @@ impl TerminalState {
 
     while !run.is_empty() {
       if self.cursor.pending_wrap {
-        self.cursor.col = 0;
-        self.cursor.pending_wrap = false;
-        self.linefeed();
+        self.wrap();
       }
 
       let n = run.len().min(self.size.cols - self.cursor.col);
-      self.grid.put_ascii(self.cursor.pos, &run[..n], self.cursor.style);
+      self.pages.put_ascii(self.cursor.pos, &run[..n], self.cursor.style);
       run = &run[n..];
 
       self.cursor.col += n - 1;
@@ -518,24 +495,19 @@ impl TerminalState {
     }
   }
 
+  /// Moves to the start of the next line, because text ran off the end of
+  /// this one. Unlike a linefeed, this marks the line as continuing.
+  fn wrap(&mut self) {
+    self.pages.set_wrapped(self.cursor.row, true);
+    self.cursor.col = 0;
+    self.linefeed();
+  }
+
   fn linefeed(&mut self) {
     self.cursor.pending_wrap = false;
     if self.cursor.row == self.scroll_end - 1 {
-      let line = self.grid.scroll_up(
-        self.scroll_start..self.scroll_end,
-        self.cursor.style,
-        self.spare.take(),
-      );
-      if self.alt_screen {
-        self.spare = Some(line);
-      } else {
-        self.scrollback.push_back(line);
-        self.scrollback_pushed += 1;
-        if self.scrollback.len() > crate::SCROLLBACK_LIMIT {
-          self.spare = self.scrollback.pop_front();
-          self.viewport_offset = self.viewport_offset.min(self.scrollback.len());
-        }
-      }
+      // Scrolling the whole screen pushes the top line into scrollback.
+      self.pages.scroll_up(self.scroll_start..self.scroll_end, self.cursor.style);
     } else if self.cursor.row < self.size.rows - 1 {
       self.cursor.row += 1;
     }
@@ -633,13 +605,14 @@ impl TerminalState {
     }
 
     self.alt_screen = set;
-    std::mem::swap(&mut self.grid, &mut self.alt_grid);
+    std::mem::swap(&mut self.pages, &mut self.alt_pages);
+    std::mem::swap(&mut self.cursor_pin, &mut self.alt_pin);
 
     if self.alt_screen {
       self.alt_cursor = self.cursor;
     } else {
       self.cursor = self.alt_cursor;
-      self.alt_grid.clear(Default::default());
+      self.alt_pages.clear_active(Default::default());
       self.alt_cursor = Default::default();
       self.alt_saved_cursor = None;
     }

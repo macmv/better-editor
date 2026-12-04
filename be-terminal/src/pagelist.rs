@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! A Ghostty-style page list: all rows of a terminal (scrollback and the
 //! active screen) in one list of fixed capacity pages.
 //!

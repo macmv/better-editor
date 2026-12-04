@@ -1,5 +1,4 @@
 use std::{
-  collections::VecDeque,
   io,
   ops::{Deref, DerefMut},
   path::{Path, PathBuf},
@@ -11,14 +10,15 @@ use anstyle_parse::Parser;
 
 pub use crate::{
   emulator::{Emulator, MouseMode},
-  grid::{Line, OwnedLine},
+  grid::Line,
   keys::{Arrow, InputModes},
   mouse::MouseModes,
+  pagelist::LineRef,
   pty::{Pty, SpawnSpec},
   screen::{Lines, Screen},
 };
 use crate::{
-  grid::Grid,
+  pagelist::{PageList, PinId},
   session::{Core, ReaderThread, Shared, Writer},
 };
 
@@ -154,21 +154,24 @@ pub struct Cursor {
 }
 
 pub struct TerminalState {
-  grid:         Grid,
+  // The screen that is shown, and everything above it in scrollback. The
+  // alternate screen has no scrollback of its own.
+  pages:        PageList,
+  // Holds the cursor over a resize, so that it stays on the same text when the
+  // lines are reflowed. The cursor itself is `cursor.pos`, which is only
+  // copied to and from the pin around a resize.
+  cursor_pin:   PinId,
   pub cursor:   Cursor,
   saved_cursor: Option<Cursor>,
   size:         Size,
 
-  scrollback:        VecDeque<OwnedLine>,
-  // Total lines ever pushed into scrollback. Lets the reader keep a scrolled
-  // back view in place as output arrives.
-  scrollback_pushed: u64,
-  viewport_offset:   usize, // 0 is live, >0 is scrolled back.
+  // The line at the top of the view, when it is scrolled back. `None` follows
+  // the bottom. This is a pin in the primary screen, so the view stays on the
+  // same text as lines are pushed into scrollback or the screen is resized.
+  viewport: Option<PinId>,
 
-  // A line to reuse the allocation of the next time the screen scrolls.
-  spare: Option<OwnedLine>,
   // Bumped before each batch of changes, so that renderers can tell which lines
-  // changed. See `OwnedLine::stamp`.
+  // changed. See `LineRef::stamp`.
   epoch: u64,
 
   // VT100 "scroll region" concept. Used by htop.
@@ -176,8 +179,10 @@ pub struct TerminalState {
   scroll_end:   usize,
 
   // Alternate screen. Used by most fullscreen apps. Disables scrolling while
-  // active.
-  alt_grid:         Grid,
+  // active. This and `pages` are swapped when switching screens, so `pages` is
+  // always the one in view.
+  alt_pages:        PageList,
+  alt_pin:          PinId,
   alt_screen:       bool,
   alt_cursor:       Cursor,
   alt_saved_cursor: Option<Cursor>,
@@ -663,37 +668,91 @@ fn advance_byte(parser: &mut Parser, state: &mut TerminalState, byte: u8) {
 }
 
 impl TerminalState {
+  /// The primary screen, with all of scrollback. This is `pages`, unless the
+  /// alternate screen is in view.
+  fn primary(&self) -> &PageList { if self.alt_screen { &self.alt_pages } else { &self.pages } }
+
+  fn primary_mut(&mut self) -> &mut PageList {
+    if self.alt_screen { &mut self.alt_pages } else { &mut self.pages }
+  }
+
   /// Returns the line at `index` of scrollback followed by the screen, or
   /// `None` if out of range. Index 0 is the oldest line of scrollback.
-  pub fn absolute_line(&self, index: usize) -> Option<&OwnedLine> {
-    if index < self.scrollback.len() {
-      Some(&self.scrollback[index])
+  pub fn absolute_line(&self, index: usize) -> Option<LineRef<'_>> {
+    let scrollback = self.scrollback_len();
+    if index < scrollback {
+      self.primary().scrollback_row(index)
     } else {
-      self.grid.line(index - self.scrollback.len())
+      self.pages.active_row(index - scrollback)
     }
   }
 
+  /// A row of the screen that is in view.
+  pub(crate) fn screen_line(&self, row: usize) -> Option<LineRef<'_>> { self.pages.active_row(row) }
+
   /// The number of lines of scrollback.
-  pub fn scrollback_len(&self) -> usize { self.scrollback.len() }
+  pub fn scrollback_len(&self) -> usize { self.primary().scrollback_len() }
 
   /// How far the viewport is scrolled back. 0 is live.
-  pub fn viewport_offset(&self) -> usize { self.viewport_offset }
+  pub fn viewport_offset(&self) -> usize {
+    let Some(pin) = self.viewport else { return 0 };
+    let primary = self.primary();
+    let (row, _) = primary.pin(pin);
+    primary.scrollback_len().saturating_sub(row)
+  }
+
+  /// Scrolls the view back by `offset` lines, within scrollback. 0 follows the
+  /// bottom. Afterwards the view stays on the same text, instead of following
+  /// the bottom, until this is called again.
+  pub(crate) fn set_viewport_offset(&mut self, offset: usize) {
+    let scrollback = self.scrollback_len();
+    let offset = offset.min(scrollback);
+    if offset == 0 {
+      self.clear_viewport();
+      return;
+    }
+
+    let row = scrollback - offset;
+    match self.viewport {
+      Some(pin) => self.primary_mut().set_pin(pin, row, 0),
+      None => self.viewport = Some(self.primary_mut().add_pin(row, 0)),
+    }
+  }
+
+  fn clear_viewport(&mut self) {
+    if let Some(pin) = self.viewport.take() {
+      self.primary_mut().remove_pin(pin);
+    }
+  }
+
+  /// Goes back to following the bottom if the view has ended up at the bottom,
+  /// so that it doesn't get left behind when more lines are pushed.
+  fn settle_viewport(&mut self) {
+    if self.viewport.is_some() && self.viewport_offset() == 0 {
+      self.clear_viewport();
+    }
+  }
 
   pub(crate) fn new(size: Size) -> Self {
+    let mut pages = PageList::new(size.cols, size.rows);
+    let cursor_pin = pages.add_pin_active(0, 0);
+    let mut alt_pages = PageList::new(size.cols, size.rows);
+    alt_pages.set_scrollback_limit(0);
+    let alt_pin = alt_pages.add_pin_active(0, 0);
+
     TerminalState {
-      grid: Grid::new(size),
+      pages,
+      cursor_pin,
       cursor: Cursor::default(),
       saved_cursor: None,
-      scrollback: VecDeque::new(),
-      scrollback_pushed: 0,
-      viewport_offset: 0,
-      spare: None,
+      viewport: None,
       epoch: 0,
       scroll_start: 0,
       scroll_end: size.rows,
       size,
 
-      alt_grid: Grid::new(size),
+      alt_pages,
+      alt_pin,
       alt_screen: false,
       alt_cursor: Cursor::default(),
       alt_saved_cursor: None,
@@ -722,8 +781,8 @@ impl TerminalState {
   /// Starts a new batch of changes. Lines written after this get a new stamp.
   pub(crate) fn begin_frame(&mut self) {
     self.epoch += 1;
-    self.grid.set_epoch(self.epoch);
-    self.alt_grid.set_epoch(self.epoch);
+    self.pages.set_epoch(self.epoch);
+    self.alt_pages.set_epoch(self.epoch);
   }
 
   pub(crate) fn resize(&mut self, size: Size) {
@@ -731,11 +790,39 @@ impl TerminalState {
       self.scroll_end = size.rows;
     }
     self.size = size;
-    // TODO: Evict lines to `scrollback` when shrinking.
-    self.grid.resize(size);
-    self.alt_grid.resize(size);
-    self.cursor.row = self.cursor.row.clamp(0, size.rows - 1);
-    self.cursor.col = self.cursor.col.clamp(0, size.cols - 1);
+
+    resize_screen(&mut self.pages, self.cursor_pin, &mut self.cursor, size);
+    resize_screen(&mut self.alt_pages, self.alt_pin, &mut self.alt_cursor, size);
+
+    for cursor in [&mut self.saved_cursor, &mut self.alt_saved_cursor].into_iter().flatten() {
+      cursor.pos.row = cursor.pos.row.min(size.rows - 1);
+      cursor.pos.col = cursor.pos.col.min(size.cols - 1);
+    }
+
+    self.scroll_end = self.scroll_end.min(size.rows);
+    if self.scroll_start >= self.scroll_end {
+      self.scroll_start = 0;
+      self.scroll_end = size.rows;
+    }
+
+    self.settle_viewport();
+  }
+}
+
+/// Resizes a screen, keeping its cursor on the same text.
+fn resize_screen(pages: &mut PageList, pin: PinId, cursor: &mut Cursor, size: Size) {
+  let row = cursor.pos.row.min(pages.active_rows() - 1);
+  let col = cursor.pos.col.min(pages.cols() - 1);
+  pages.set_pin_active(pin, row, col);
+  pages.resize(size.cols, size.rows, Some(pin));
+
+  // A cursor that was waiting to wrap is just past the last character in its
+  // row. If that character is no longer in the last column, it isn't waiting.
+  let pos = pages.pin_active(pin).unwrap_or_default();
+  cursor.pos = Position { row: pos.row.min(size.rows - 1), col: pos.col.min(size.cols - 1) };
+  if cursor.pending_wrap && cursor.pos.col + 1 < size.cols {
+    cursor.pos.col += 1;
+    cursor.pending_wrap = false;
   }
 }
 
