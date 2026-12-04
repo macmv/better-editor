@@ -158,8 +158,11 @@ pub struct TerminalState {
   saved_cursor: Option<Cursor>,
   size:         Size,
 
-  scrollback:      VecDeque<OwnedLine>,
-  viewport_offset: usize, // 0 is live, >0 is scrolled back.
+  scrollback:        VecDeque<OwnedLine>,
+  // Total lines ever pushed into scrollback. Lets the reader keep a scrolled
+  // back view in place as output arrives.
+  scrollback_pushed: u64,
+  viewport_offset:   usize, // 0 is live, >0 is scrolled back.
 
   // A line to reuse the allocation of the next time the screen scrolls.
   spare: Option<OwnedLine>,
@@ -681,6 +684,7 @@ impl TerminalState {
       cursor: Cursor::default(),
       saved_cursor: None,
       scrollback: VecDeque::new(),
+      scrollback_pushed: 0,
       viewport_offset: 0,
       spare: None,
       epoch: 0,

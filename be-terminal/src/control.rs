@@ -530,6 +530,7 @@ impl TerminalState {
         self.spare = Some(line);
       } else {
         self.scrollback.push_back(line);
+        self.scrollback_pushed += 1;
         if self.scrollback.len() > crate::SCROLLBACK_LIMIT {
           self.spare = self.scrollback.pop_front();
           self.viewport_offset = self.viewport_offset.min(self.scrollback.len());

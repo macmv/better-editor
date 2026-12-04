@@ -94,8 +94,10 @@ impl Shared {
   /// Scrolls back by `dy` lines (forward if negative), within scrollback.
   pub fn scroll(&self, dy: i32) {
     let max = self.scrollback_len();
-    let offset = self.viewport.load(Ordering::Relaxed).min(max);
-    self.viewport.store(offset.saturating_add_signed(dy as isize).min(max), Ordering::Relaxed);
+    // One atomic update, as the reader also bumps this when scrollback grows.
+    let _ = self.viewport.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+      Some(v.min(max).saturating_add_signed(dy as isize).min(max))
+    });
   }
 
   /// Scrolls all the way down to the live screen. Returns whether that moved
@@ -141,12 +143,14 @@ pub(crate) struct Core {
   changed: bool,
   // How far back the last published screen was scrolled.
   offset:  usize,
+  // `scrollback_pushed` as of the last publish.
+  pushed:  u64,
 }
 
 impl Core {
   /// Makes an emulator, and publishes its blank screen.
   pub fn new(size: Size, shared: Arc<Shared>) -> Core {
-    let mut core = Core { emu: Emulator::new(size), shared, changed: true, offset: 0 };
+    let mut core = Core { emu: Emulator::new(size), shared, changed: true, offset: 0, pushed: 0 };
     core.publish();
     core
   }
@@ -206,6 +210,18 @@ impl Core {
       return;
     }
     self.changed = false;
+
+    // If the ui is scrolled back, keep it looking at the same lines as new
+    // ones are pushed into scrollback, instead of letting them slide past.
+    let pushed = self.emu.state.scrollback_pushed;
+    let new = usize::try_from(pushed - self.pushed).unwrap_or(usize::MAX);
+    self.pushed = pushed;
+    if new > 0 {
+      let max = self.emu.state.scrollback.len();
+      let _ = self.shared.viewport.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        if v == 0 { None } else { Some(v.saturating_add(new).min(max)) }
+      });
+    }
 
     self.offset = self.shared.viewport.load(Ordering::Relaxed).min(self.emu.state.scrollback.len());
     self.emu.state.viewport_offset = self.offset;
