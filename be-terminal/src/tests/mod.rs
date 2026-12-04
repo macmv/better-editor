@@ -367,6 +367,147 @@ fn scrollback_is_capped() {
   assert_eq!(vt.state.absolute_line(1).unwrap().to_string().trim_end(), "0");
 }
 
+// --- Resize and reflow ---
+
+fn text_of(state: &TerminalState, index: usize) -> String {
+  state.absolute_line(index).unwrap().to_string().trim_end().to_string()
+}
+
+#[test]
+fn resize_reflows_a_long_line_and_the_cursor() {
+  let mut emu = crate::Emulator::new(Size { rows: 4, cols: 10 });
+  emu.feed(b"abcdefghijklmnopqrst12");
+  assert_eq!(emu.lines(), ["abcdefghij", "klmnopqrst", "12"]);
+  assert_eq!(emu.state().cursor.pos, Position { row: 2, col: 2 });
+
+  emu.resize(Size { rows: 4, cols: 5 });
+  assert_eq!(emu.lines(), ["abcde", "fghij", "klmno", "pqrst", "12"]);
+  // The cursor stays just after the "2".
+  let cursor = emu.state().cursor.pos;
+  assert_eq!(cursor.col, 2);
+  assert_eq!(text_of(emu.state(), emu.state().scrollback_len() + cursor.row), "12");
+
+  emu.resize(Size { rows: 4, cols: 10 });
+  assert_eq!(emu.lines(), ["abcdefghij", "klmnopqrst", "12"]);
+  assert_eq!(emu.state().cursor.pos, Position { row: 2, col: 2 });
+
+  emu.resize(Size { rows: 4, cols: 30 });
+  assert_eq!(emu.lines(), ["abcdefghijklmnopqrst12"]);
+  assert_eq!(emu.state().cursor.pos, Position { row: 0, col: 22 });
+
+  // Typing continues where the cursor is.
+  emu.feed(b"!");
+  assert_eq!(emu.lines(), ["abcdefghijklmnopqrst12!"]);
+}
+
+#[test]
+fn resize_keeps_a_pending_wrap_after_the_last_character() {
+  let mut emu = crate::Emulator::new(Size { rows: 3, cols: 4 });
+  emu.feed(b"abcd");
+  assert!(emu.state().cursor.pending_wrap);
+
+  emu.resize(Size { rows: 3, cols: 8 });
+  assert!(!emu.state().cursor.pending_wrap);
+  assert_eq!(emu.state().cursor.pos, Position { row: 0, col: 4 });
+  emu.feed(b"e");
+  assert_eq!(emu.lines(), ["abcde"]);
+}
+
+#[test]
+fn shrinking_rows_keeps_content_in_scrollback() {
+  let mut emu = crate::Emulator::new(Size { rows: 5, cols: 6 });
+  emu.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+  assert_eq!(emu.state().scrollback_len(), 0);
+
+  emu.resize(Size { rows: 3, cols: 6 });
+  assert_eq!(emu.state().scrollback_len(), 2);
+  assert_eq!(emu.lines(), ["1", "2", "3", "4", "5"]);
+  assert_eq!(emu.state().cursor.pos, Position { row: 2, col: 1 });
+  assert_eq!(emu.screen_line(2).unwrap().to_string().trim_end(), "5");
+
+  // Growing again pulls the lines back, with the cursor still on the "5".
+  emu.resize(Size { rows: 5, cols: 6 });
+  assert_eq!(emu.state().scrollback_len(), 0);
+  assert_eq!(emu.state().cursor.pos, Position { row: 4, col: 1 });
+  assert_eq!(emu.lines(), ["1", "2", "3", "4", "5"]);
+}
+
+#[test]
+fn viewport_stays_on_the_same_text() {
+  let mut vt = Vt::new(3, 10);
+  for i in 0..20 {
+    vt.feed_bytes(format!("line{i}\r\n").as_bytes());
+  }
+  vt.state.set_viewport_offset(5);
+  let top =
+    |state: &TerminalState| text_of(state, state.scrollback_len() - state.viewport_offset());
+  let want = top(&vt.state);
+  assert_eq!(vt.state.viewport_offset(), 5);
+
+  // New output doesn't move the view.
+  vt.feed_bytes(b"more\r\nand more\r\n");
+  assert_eq!(vt.state.viewport_offset(), 7);
+  assert_eq!(top(&vt.state), want);
+
+  // Reflowing and changing the height doesn't either.
+  for size in [Size { rows: 3, cols: 4 }, Size { rows: 6, cols: 3 }, Size { rows: 4, cols: 10 }] {
+    vt.state.resize(size);
+    // A narrower screen cuts the line, so the top of the view may only show the
+    // start of it.
+    assert!(want.starts_with(&top(&vt.state)), "{size:?}: {:?}", top(&vt.state));
+    assert!(!top(&vt.state).is_empty(), "{size:?}");
+  }
+  assert_eq!(top(&vt.state), want);
+
+  // A view at the bottom keeps following it.
+  vt.state.set_viewport_offset(0);
+  vt.feed_bytes(b"last\r\n");
+  assert_eq!(vt.state.viewport_offset(), 0);
+}
+
+#[test]
+fn viewport_is_clamped_when_scrollback_is_pruned() {
+  let mut vt = Vt::new(2, 4);
+  for i in 0..crate::SCROLLBACK_LIMIT + 5 {
+    vt.feed(s().print(&format!("{}", i % 10)).crlf());
+  }
+  vt.state.set_viewport_offset(usize::MAX);
+  assert_eq!(vt.state.viewport_offset(), crate::SCROLLBACK_LIMIT);
+  vt.feed(s().print("x").crlf().print("y").crlf());
+  assert_eq!(vt.state.viewport_offset(), crate::SCROLLBACK_LIMIT);
+}
+
+#[test]
+fn soft_wrap_is_marked_where_text_wraps() {
+  let wrapped =
+    |vt: &Vt| (0..3).map(|r| vt.state.screen_line(r).unwrap().wrapped()).collect::<Vec<_>>();
+
+  // The fast path.
+  let mut vt = Vt::new(3, 4);
+  vt.feed_bytes(b"abcdefgh");
+  assert_eq!(wrapped(&vt), [true, false, false]);
+
+  // The parser.
+  let mut vt = Vt::new(3, 4);
+  vt.feed_slow(b"abcdefgh");
+  assert_eq!(wrapped(&vt), [true, false, false]);
+
+  // A line that exactly fits is not wrapped until more text arrives, and a
+  // newline is never a wrap.
+  let mut vt = Vt::new(3, 4);
+  vt.feed_bytes(b"abcd");
+  assert_eq!(wrapped(&vt), [false, false, false]);
+  vt.feed_bytes(b"\r\nef");
+  assert_eq!(wrapped(&vt), [false, false, false]);
+
+  // Wrapping at the bottom of the screen marks the line that scrolls off.
+  let mut vt = Vt::new(2, 4);
+  vt.feed_bytes(b"abcdefghij");
+  assert_eq!(vt.state.scrollback_len(), 1);
+  assert!(vt.state.absolute_line(0).unwrap().wrapped());
+  assert_eq!(text_of(&vt.state, 0), "abcd");
+}
+
 // --- Fast path ---
 
 #[test]
