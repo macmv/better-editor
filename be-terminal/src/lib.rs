@@ -129,6 +129,15 @@ enum Backend {
   },
 }
 
+/// How the cursor is drawn, set by the program with `CSI Ps SP q`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+  #[default]
+  Block,
+  Underline,
+  Bar,
+}
+
 #[derive(Clone, Copy)]
 pub struct Cursor {
   pub pos:            Position,
@@ -136,6 +145,7 @@ pub struct Cursor {
   pub insert:         bool,
   pub line_feed:      bool,
   pub blink:          bool,
+  pub shape:          CursorShape,
   pub auto_wrap:      bool,
   pub pending_wrap:   bool,
   pub style:          Style,
@@ -727,6 +737,7 @@ impl Default for Cursor {
       insert:       false,
       line_feed:    false,
       blink:        false,
+      shape:        CursorShape::Block,
       auto_wrap:    true,
       pending_wrap: false,
       style:        Default::default(),

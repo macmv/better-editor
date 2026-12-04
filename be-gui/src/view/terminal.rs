@@ -232,8 +232,9 @@ impl TerminalView {
     // bottom.
     let mut cursor_pos = state.cursor.pos;
     cursor_pos.row += state.viewport_offset();
-    options.cursor = (state.cursor.visible && cursor_pos.row < self.size.rows)
-      .then(|| CursorDraw { pos: cursor_pos, focused: self.focused });
+    options.cursor = (state.cursor.visible && cursor_pos.row < self.size.rows).then(|| {
+      CursorDraw { pos: cursor_pos, focused: self.focused, shape: state.cursor.shape }
+    });
 
     self.painter.draw(render, state, &options);
   }

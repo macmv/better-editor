@@ -172,10 +172,11 @@ impl ShellView {
       let state = job.emulator.state();
       let mut options =
         DrawOptions::screen(state, Rect::from_origin_size(Point::ZERO, size), self.grid.rows);
-      options.cursor = state
-        .cursor
-        .visible
-        .then(|| CursorDraw { pos: state.cursor.pos, focused: self.focused });
+      options.cursor = state.cursor.visible.then(|| CursorDraw {
+        pos:     state.cursor.pos,
+        focused: self.focused,
+        shape:   state.cursor.shape,
+      });
       painter(&mut self.painters, job.id).draw(render, state, &options);
       return;
     }
@@ -334,6 +335,7 @@ fn draw_output(
     CursorDraw {
       pos: Position { row: row.saturating_sub(first), col: state.cursor.pos.col },
       focused,
+      shape: state.cursor.shape,
     }
   });
   let cursor = cursor.filter(|c| c.pos.row < last - first);

@@ -343,7 +343,25 @@ impl Perform for TerminalState {
         2026 => self.send_text(&format!("\x1b[?2026;{}$y", if self.synchronized { 1 } else { 2 })),
         _ => unhandled!("report private mode"),
       },
-      (b'q', [b' ']) => unhandled!("set cursor style"),
+      (b'q', [b' ']) => {
+        // Odd values blink, even values are steady. 0 is the default (a block).
+        use crate::CursorShape::*;
+        let style = match next_param_or(0) {
+          0 | 1 => Some((Block, true)),
+          2 => Some((Block, false)),
+          3 => Some((Underline, true)),
+          4 => Some((Underline, false)),
+          5 => Some((Bar, true)),
+          6 => Some((Bar, false)),
+          _ => None,
+        };
+        if let Some((shape, blink)) = style {
+          self.cursor.shape = shape;
+          self.cursor.blink = blink;
+        } else {
+          unhandled!("set cursor style");
+        }
+      }
       (b'r', []) => {
         let scroll_start = (next_param_or(1) as usize - 1).clamp(0, self.size.rows - 1);
         let scroll_end = (next_param_or(self.size.rows as u16) as usize).clamp(0, self.size.rows);

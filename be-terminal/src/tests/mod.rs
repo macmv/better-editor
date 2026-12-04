@@ -101,6 +101,23 @@ fn default_color_queries_report_rendered_colors() {
   );
 }
 
+#[test]
+fn cursor_shape() {
+  use crate::CursorShape::*;
+  let mut vt = Vt::new(3, 80);
+  assert_eq!(vt.state.cursor.shape, Block);
+  for (seq, shape, blink) in [
+    (&b"\x1b[6 q"[..], Bar, false),
+    (b"\x1b[5 q", Bar, true),
+    (b"\x1b[4 q", Underline, false),
+    (b"\x1b[2 q", Block, false),
+    (b"\x1b[0 q", Block, true),
+  ] {
+    vt.feed_bytes(seq);
+    assert_eq!((vt.state.cursor.shape, vt.state.cursor.blink), (shape, blink));
+  }
+}
+
 impl Vt {
   fn new(rows: usize, cols: usize) -> Self {
     Vt { state: TerminalState::new(Size { rows, cols }), parser: Parser::<Utf8Parser>::new() }

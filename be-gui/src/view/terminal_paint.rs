@@ -36,6 +36,8 @@ pub struct CursorDraw {
   pub pos:     Position,
   /// Focused cursors are filled, unfocused ones are an outline.
   pub focused: bool,
+  /// The shape of a focused cursor.
+  pub shape:   be_terminal::CursorShape,
 }
 
 pub struct DrawOptions {
@@ -152,7 +154,18 @@ impl TerminalPainter {
         ),
         (character_size.width.ceil(), character_size.height.ceil()),
       );
-      if cursor_draw.focused {
+      if cursor_draw.focused && cursor_draw.shape != be_terminal::CursorShape::Block {
+        // Bars and underlines don't cover the character, so there is no need to
+        // redraw it.
+        let thickness = (2.0 * render.scale()).ceil();
+        let shape = match cursor_draw.shape {
+          be_terminal::CursorShape::Bar => {
+            Rect::new(cursor.x0, cursor.y0, cursor.x0 + thickness, cursor.y1)
+          }
+          _ => Rect::new(cursor.x0, cursor.y1 - thickness, cursor.x1, cursor.y1),
+        };
+        render.fill(&shape, render.theme().text);
+      } else if cursor_draw.focused {
         render.fill(&cursor.ceil(), render.theme().text);
 
         if let Some(line) = display_line(state, options, pos.row as isize) {
