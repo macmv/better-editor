@@ -459,6 +459,11 @@ impl Terminal {
   fn mouse_modes(&self) -> MouseModes { self.shared.modes().mouse }
 
   fn write_keys(&mut self, bytes: Vec<u8>) {
+    // Sending anything snaps the view back to the bottom.
+    if self.shared.scroll_to_bottom() {
+      self.sync();
+    }
+
     match &mut self.backend {
       Backend::Pumped { host, .. } => host.write_bytes(&bytes),
       // Straight to the pty, so that a key doesn't wait for anything.

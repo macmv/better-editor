@@ -98,6 +98,10 @@ impl Shared {
     self.viewport.store(offset.saturating_add_signed(dy as isize).min(max), Ordering::Relaxed);
   }
 
+  /// Scrolls all the way down to the live screen. Returns whether that moved
+  /// the view.
+  pub fn scroll_to_bottom(&self) -> bool { self.viewport.swap(0, Ordering::Relaxed) != 0 }
+
   pub fn request_resize(&self, size: Size) { self.control().resize = Some(size); }
 
   pub fn request_colors(&self, foreground: [u8; 3], background: [u8; 3]) {
