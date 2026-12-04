@@ -27,6 +27,7 @@ mod emulator;
 mod grid;
 pub mod keys;
 pub mod mouse;
+mod pagelist;
 mod pty;
 mod screen;
 mod session;
@@ -327,7 +328,7 @@ pub enum BuiltinColor {
   White,
 }
 
-#[derive(Default, Copy, Clone, PartialEq, Eq)]
+#[derive(Default, Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Position {
   pub row: usize,
   pub col: usize,

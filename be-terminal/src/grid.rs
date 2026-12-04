@@ -7,6 +7,9 @@ use crate::{Position, Size, Style};
 
 static NEXT_LINE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Returns a line id that has never been handed out before.
+pub(crate) fn next_line_id() -> u64 { NEXT_LINE_ID.fetch_add(1, Ordering::Relaxed) }
+
 pub struct Grid {
   lines: Vec<OwnedLine>,
   size:  Size,
@@ -17,8 +20,8 @@ pub struct Grid {
 
 #[derive(Clone, Copy)]
 pub struct Cell {
-  c:     char,
-  style: Style,
+  pub(crate) c:     char,
+  pub(crate) style: Style,
 }
 
 /// A line of cells, with enough identity for a renderer to cache what it drew.
